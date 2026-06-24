@@ -114,7 +114,7 @@ public class ReplicaCountTest {
     replicaCount.put(Replica.Type.NRT, 1);
     replicaCount.put(Replica.Type.TLOG, 2);
 
-    assertEquals("nrt=1, tlog=2, pull=0", replicaCount.toString());
+    assertEquals("nrt=1, tlog=2, pull=0, storage=0", replicaCount.toString());
   }
 
   @Test

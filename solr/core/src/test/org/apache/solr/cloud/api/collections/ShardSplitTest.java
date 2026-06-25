@@ -469,6 +469,9 @@ public class ShardSplitTest extends BasicDistributedZkTest {
                 case PULL:
                   actualPull.incrementAndGet();
                   break;
+                case STORAGE:
+                  // STORAGE is read-only like PULL and is not exercised by split tests
+                  break;
               }
             });
     assertEquals("actual NRT", numNrt, actualNrt.get());

@@ -93,12 +93,9 @@ import org.apache.solr.client.solrj.impl.SolrHttpConstants;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
 import org.apache.solr.client.solrj.response.InputStreamResponseParser;
-import org.apache.solr.cloud.CloudDescriptor;
-import org.apache.solr.cloud.ZkController;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.ClusterState;
-import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.SolrParams;
@@ -178,6 +175,9 @@ public class IndexFetcher {
   boolean fetchFromLeader = false;
 
   private final HttpJettySolrClient solrClient;
+
+  // HydrationSource for the current fetch operation (set in fetchLatestIndex, used by FileFetcher)
+  private HydrationSource currentHydrationSource;
 
   private Integer soTimeout;
 
@@ -290,7 +290,7 @@ public class IndexFetcher {
         createSolrClient(solrCore, httpBasicAuthUser, httpBasicAuthPassword, leaderBaseUrl);
   }
 
-  private void setLeaderCoreUrl(String leaderCoreUrl) {
+  void setLeaderCoreUrl(String leaderCoreUrl) {
     if (leaderCoreUrl != null) {
       leaderCoreUrl = leaderCoreUrl.trim();
       ClusterState clusterState =
@@ -388,6 +388,26 @@ public class IndexFetcher {
     }
   }
 
+  /**
+   * Fetches the file list via a HydrationSource and updates internal state (filesToDownload,
+   * confFilesToDownload). This method preserves the exact side-effect behavior of fetchFileList but
+   * routes the source call through the abstraction.
+   */
+  @SuppressWarnings({"unchecked"})
+  private void fetchFileListViaSource(HydrationSource source, long gen) throws IOException {
+    NamedList<?> response = source.getFileListForGeneration(gen);
+
+    List<Map<String, Object>> files = (List<Map<String, Object>>) response.get(CMD_GET_FILE_LIST);
+    if (files != null) filesToDownload = Collections.synchronizedList(files);
+    else {
+      filesToDownload = List.of();
+      log.error("No files to download for index generation: {}", gen);
+    }
+
+    files = (List<Map<String, Object>>) response.get(CONF_FILES);
+    if (files != null) confFilesToDownload = Collections.synchronizedList(files);
+  }
+
   IndexFetchResult fetchLatestIndex(boolean forceReplication)
       throws IOException, InterruptedException {
     return fetchLatestIndex(forceReplication, false);
@@ -423,47 +443,31 @@ public class IndexFetcher {
       log.info("Last replication failed, so I'll force replication");
     }
 
+    // Create the hydration source (leader-based for TLOG/PULL; future: storage-based)
+    HydrationSource hydrationSource =
+        fetchFromLeader
+            ? new LeaderHydrationSource(
+                solrCore, solrClient, this, useInternalCompression, useExternalCompression)
+            : null;
+    // Store for FileFetcher.getStream() to delegate to
+    this.currentHydrationSource = hydrationSource;
+
     try {
-      if (fetchFromLeader) {
-        assert !solrCore.isClosed() : "Replication should be stopped before closing the core";
-        Replica replica = getLeaderReplica();
-        CloudDescriptor cd = solrCore.getCoreDescriptor().getCloudDescriptor();
-        if (cd.getCoreNodeName().equals(replica.getName())) {
-          return IndexFetchResult.EXPECTING_NON_LEADER;
-        }
-        if (replica.getState() != Replica.State.ACTIVE) {
-          if (log.isInfoEnabled()) {
-            log.info(
-                "Replica {} is leader but it's state is {}, skipping replication",
-                replica.getName(),
-                replica.getState());
-          }
-          return IndexFetchResult.LEADER_IS_NOT_ACTIVE;
-        }
-        if (!solrCore
-            .getCoreContainer()
-            .getZkController()
-            .getClusterState()
-            .liveNodesContain(replica.getNodeName())) {
-          if (log.isInfoEnabled()) {
-            log.info(
-                "Replica {} is leader but it's not hosted on a live node, skipping replication",
-                replica.getName());
-          }
-          return IndexFetchResult.LEADER_IS_NOT_ACTIVE;
-        }
-        if (!replica.getCoreUrl().equals(leaderCoreUrl)) {
-          setLeaderCoreUrl(replica.getCoreUrl());
-          log.info("Updated leaderUrl to {}", leaderCoreUrl);
-          // TODO: Do we need to set forceReplication = true?
-        } else {
-          log.debug("leaderUrl didn't change");
+      if (hydrationSource != null) {
+        // Resolve the leader location and validate it is reachable/active. A non-null result means
+        // short-circuit and return it immediately (e.g., this core is the leader, or the leader is
+        // not active/live). Errors that should abort the fetch (no leader / leader-retry timeout)
+        // propagate out exactly as before.
+        IndexFetchResult early = hydrationSource.resolveSourceLocation();
+        if (early != null) {
+          return early;
         }
       }
       // get the current 'replicateable' index version in the leader
       NamedList<?> response;
       try {
-        response = getLatestVersion();
+        response =
+            hydrationSource != null ? hydrationSource.getLatestVersion() : getLatestVersion();
       } catch (Exception e) {
         final String errorMsg = e.toString();
         if (StrUtils.isNotNullOrEmpty(errorMsg) && errorMsg.contains(INTERRUPT_RESPONSE_MESSAGE)) {
@@ -554,7 +558,13 @@ public class IndexFetcher {
       }
       log.info("Starting replication process");
       // get the list of files first
-      fetchFileList(latestGeneration);
+      if (hydrationSource != null) {
+        // Route through hydration source for leader-based replication
+        fetchFileListViaSource(hydrationSource, latestGeneration);
+      } else {
+        // Legacy path for non-cloud replication (direct leader URL)
+        fetchFileList(latestGeneration);
+      }
       // this can happen if the commit point is deleted before we fetch the file list.
       if (filesToDownload.isEmpty()) {
         return IndexFetchResult.PEER_INDEX_COMMIT_DELETED;
@@ -769,18 +779,19 @@ public class IndexFetcher {
         throw new SolrException(ErrorCode.SERVER_ERROR, "Index fetch failed : ", e);
       }
     } finally {
+      if (hydrationSource != null) {
+        try {
+          hydrationSource.close();
+        } catch (IOException e) {
+          log.warn("Error closing hydration source", e);
+        }
+      }
+      // Clear the hydration source reference
+      this.currentHydrationSource = null;
       if (!cleanupDone) {
         cleanup(solrCore, tmpIndexDir, indexDir, deleteTmpIdxDir, tmpTlogDir, successfulInstall);
       }
     }
-  }
-
-  private Replica getLeaderReplica() throws InterruptedException {
-    ZkController zkController = solrCore.getCoreContainer().getZkController();
-    CloudDescriptor cd = solrCore.getCoreDescriptor().getCloudDescriptor();
-    Replica leaderReplica =
-        zkController.getZkStateReader().getLeaderRetry(cd.getCollectionName(), cd.getShardId());
-    return leaderReplica;
   }
 
   private void cleanup(
@@ -1766,6 +1777,15 @@ public class IndexFetcher {
 
     /** Open a new stream using HttpClient */
     private FastInputStream getStream() throws IOException {
+      // If we have a hydration source, delegate to it (leader-based or future storage-based)
+      if (currentHydrationSource != null) {
+        // Determine if this is a conf file based on the solrParamOutput
+        boolean confFile = CONF_FILE_SHORT.equals(solrParamOutput);
+        return currentHydrationSource.openFileStream(
+            fileName, indexGen, bytesDownloaded, confFile, includeChecksum);
+      }
+
+      // Legacy path: direct leader fetch (non-cloud replication; fetchFromLeader == false)
       ModifiableSolrParams params = new ModifiableSolrParams();
 
       // the method is command=filecontent
@@ -1947,6 +1967,14 @@ public class IndexFetcher {
 
   String getLeaderCoreUrl() {
     return leaderCoreUrl;
+  }
+
+  String getLeaderBaseUrl() {
+    return leaderBaseUrl;
+  }
+
+  String getLeaderCoreName() {
+    return leaderCoreName;
   }
 
   private static final int MAX_RETRIES = 5;

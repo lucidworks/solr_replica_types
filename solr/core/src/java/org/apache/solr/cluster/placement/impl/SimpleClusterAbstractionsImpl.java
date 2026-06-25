@@ -392,6 +392,7 @@ class SimpleClusterAbstractionsImpl {
           return Replica.ReplicaType.TLOG;
         case PULL:
           return Replica.ReplicaType.PULL;
+          // TODO(F3): add case STORAGE when placement API has STORAGE ReplicaType enum value
         default:
           throw new RuntimeException("Unexpected " + type);
       }
@@ -456,6 +457,7 @@ class SimpleClusterAbstractionsImpl {
           return org.apache.solr.common.cloud.Replica.Type.TLOG;
         case PULL:
           return org.apache.solr.common.cloud.Replica.Type.PULL;
+          // TODO(F3): add case STORAGE when placement API has STORAGE ReplicaType enum value
         default:
           throw new IllegalArgumentException("Unknown " + type);
       }

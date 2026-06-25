@@ -1,4 +1,4 @@
-title: Add storage-replica pointer model (latest.json)
+title: Add storage-contract pointer (latest.json) and reader for storage-pull replicas
 type: added
 authors:
   - name: Joe Streeky

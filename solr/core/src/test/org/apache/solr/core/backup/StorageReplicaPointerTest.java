@@ -301,4 +301,41 @@ public class StorageReplicaPointerTest extends SolrTestCaseJ4 {
     assertEquals(specialCollection, deserialized.getCollection());
     assertEquals(specialPublisher, deserialized.getPublisherId());
   }
+
+  @Test
+  public void testRejectsMissingPublishedAtEpochMs() {
+    Map<String, Object> missingTimestampMap = new HashMap<>();
+    missingTimestampMap.put("schemaVersion", 1);
+    missingTimestampMap.put("collection", "testCollection");
+    missingTimestampMap.put("backupId", 42);
+    // publishedAtEpochMs intentionally omitted
+    missingTimestampMap.put("publisherId", "test-publisher");
+
+    SolrException e =
+        assertThrows(SolrException.class, () -> StorageReplicaPointer.fromMap(missingTimestampMap));
+    assertTrue(e.getMessage().contains("missing or invalid required fields"));
+    assertEquals(SolrException.ErrorCode.BAD_REQUEST.code, e.code());
+  }
+
+  @Test
+  public void testToleratesAbsentPublisherId() {
+    Map<String, Object> noPublisherIdMap = new HashMap<>();
+    noPublisherIdMap.put("schemaVersion", 1);
+    noPublisherIdMap.put("collection", "testCollection");
+    noPublisherIdMap.put("backupId", 42);
+    noPublisherIdMap.put("publishedAtEpochMs", 1234567890000L);
+    // publisherId intentionally omitted
+
+    StorageReplicaPointer pointer = StorageReplicaPointer.fromMap(noPublisherIdMap);
+
+    assertNotNull(pointer);
+    assertEquals("testCollection", pointer.getCollection());
+    assertEquals(42, pointer.getBackupId());
+    assertEquals(1234567890000L, pointer.getPublishedAtEpochMs());
+    assertNull("publisherId should be null when absent", pointer.getPublisherId());
+
+    // Verify toMap() omits the key when null
+    Map<String, Object> serialized = pointer.toMap();
+    assertFalse("toMap() should omit publisherId when null", serialized.containsKey("publisherId"));
+  }
 }

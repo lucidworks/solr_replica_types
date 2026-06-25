@@ -1,0 +1,7 @@
+title: Extract pluggable HydrationSource seam in IndexFetcher for TLOG/PULL/STORAGE replica hydration. Introduces HydrationSource interface for the three source-location resolution and metadata operations (resolveSourceLocation, getLatestVersion, getFileListForGeneration). LeaderHydrationSource implements the existing leader-based behavior byte-for-byte. This is a pure refactor; no behavior change. Future STORAGE replicas will use a storage-based implementation.
+type: changed
+authors:
+- name: Joe Streeky
+links:
+- name: "storage-pull-replica F1"
+  url: "https://github.com/lucidworks/solr_replica_types"

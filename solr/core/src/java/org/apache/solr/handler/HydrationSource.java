@@ -24,9 +24,7 @@ import org.apache.solr.common.util.NamedList;
  * (TLOG/PULL) the source is the shard leader; future STORAGE replicas will fetch from object
  * storage.
  *
- * <p>This interface covers the three <em>source-location resolution + metadata</em> operations
- * IndexFetcher needs to determine what to download. Actual file download remains source-independent
- * and is handled separately via FileFetcher.
+ * <p>This interface covers source-location resolution, metadata queries, and file-byte fetching.
  *
  * @since solr 10.0
  */
@@ -75,6 +73,25 @@ public interface HydrationSource extends AutoCloseable {
    * @throws IOException if the request fails
    */
   NamedList<Object> getFileListForGeneration(long generation) throws IOException;
+
+  /**
+   * Opens an input stream to fetch the bytes of a specific file at the given generation.
+   *
+   * <p>Matches IndexFetcher.FileFetcher.getStream() ~1769-1820. The returned stream is positioned
+   * at the requested offset (for resume), may be compressed (depending on the source's compression
+   * config), and optionally includes checksums.
+   *
+   * @param fileName the name of the file to fetch
+   * @param generation the index generation
+   * @param offset the byte offset to start reading from (for resume; 0 for a fresh download)
+   * @param confFile true if this is a configuration file, false if it's an index file
+   * @param includeChecksum true to request per-packet checksums in the stream
+   * @return a FastInputStream ready to read file bytes
+   * @throws IOException if the stream cannot be opened or an error occurs
+   */
+  org.apache.solr.common.util.FastInputStream openFileStream(
+      String fileName, long generation, long offset, boolean confFile, boolean includeChecksum)
+      throws IOException;
 
   /** Closes any resources held by this source (e.g., HTTP clients). */
   @Override

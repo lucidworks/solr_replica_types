@@ -17,16 +17,27 @@
 package org.apache.solr.handler;
 
 import static org.apache.solr.common.params.CommonParams.JAVABIN;
+import static org.apache.solr.handler.ReplicationHandler.CMD_GET_FILE;
 import static org.apache.solr.handler.ReplicationHandler.CMD_GET_FILE_LIST;
 import static org.apache.solr.handler.ReplicationHandler.CMD_INDEX_VERSION;
 import static org.apache.solr.handler.ReplicationHandler.COMMAND;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.CHECKSUM;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.COMPRESSION;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.CONF_FILE_SHORT;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.FILE;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.FILE_STREAM;
 import static org.apache.solr.handler.admin.api.ReplicationAPIBase.GENERATION;
+import static org.apache.solr.handler.admin.api.ReplicationAPIBase.OFFSET;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.util.Locale;
+import java.util.zip.InflaterInputStream;
 import org.apache.solr.client.solrj.SolrRequest;
 import org.apache.solr.client.solrj.SolrServerException;
 import org.apache.solr.client.solrj.jetty.HttpJettySolrClient;
 import org.apache.solr.client.solrj.request.GenericSolrRequest;
+import org.apache.solr.client.solrj.response.InputStreamResponseParser;
 import org.apache.solr.cloud.CloudDescriptor;
 import org.apache.solr.cloud.ZkController;
 import org.apache.solr.common.SolrException;
@@ -34,6 +45,8 @@ import org.apache.solr.common.cloud.Replica;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.SolrParams;
+import org.apache.solr.common.util.FastInputStream;
+import org.apache.solr.common.util.IOUtils;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.core.SolrCore;
 import org.slf4j.Logger;
@@ -57,18 +70,30 @@ public class LeaderHydrationSource implements HydrationSource {
   private String leaderBaseUrl;
   private String leaderCoreName;
 
+  // Compression config (mirrors IndexFetcher's useInternalCompression/useExternalCompression)
+  private final boolean useInternalCompression;
+  private final boolean useExternalCompression;
+
   /**
    * Constructs a leader hydration source.
    *
    * @param solrCore the core being replicated
    * @param solrClient the HTTP client for talking to the leader
    * @param indexFetcher back-reference to IndexFetcher (for setLeaderCoreUrl)
+   * @param useInternalCompression whether to request internal compression (server-side deflate)
+   * @param useExternalCompression whether to request external compression (Accept-Encoding: gzip)
    */
   public LeaderHydrationSource(
-      SolrCore solrCore, HttpJettySolrClient solrClient, IndexFetcher indexFetcher) {
+      SolrCore solrCore,
+      HttpJettySolrClient solrClient,
+      IndexFetcher indexFetcher,
+      boolean useInternalCompression,
+      boolean useExternalCompression) {
     this.solrCore = solrCore;
     this.solrClient = solrClient;
     this.indexFetcher = indexFetcher;
+    this.useInternalCompression = useInternalCompression;
+    this.useExternalCompression = useExternalCompression;
   }
 
   @Override
@@ -160,9 +185,75 @@ public class LeaderHydrationSource implements HydrationSource {
   }
 
   @Override
+  public FastInputStream openFileStream(
+      String fileName, long generation, long offset, boolean confFile, boolean includeChecksum)
+      throws IOException {
+    // Corresponds to IndexFetcher.FileFetcher.getStream() lines 1769-1820
+    // Moved here to abstract file-byte fetching from the leader (vs future storage sources)
+    ModifiableSolrParams params = new ModifiableSolrParams();
+
+    // the method is command=filecontent
+    params.set(COMMAND, CMD_GET_FILE);
+    params.set(GENERATION, Long.toString(generation));
+    // add the file name; param name depends on whether it's a conf file or index file
+    params.set(confFile ? CONF_FILE_SHORT : FILE, fileName);
+    if (useInternalCompression) {
+      params.set(COMPRESSION, "true");
+    }
+    // use checksum
+    if (includeChecksum) {
+      params.set(CHECKSUM, true);
+    }
+    // wt=filestream this is a custom protocol
+    params.set(CommonParams.WT, FILE_STREAM);
+    // This happens if there is a failure there is a retry. the offset=<sizedownloaded> ensures
+    // that the server starts from the offset
+    if (offset > 0) {
+      params.set(OFFSET, Long.toString(offset));
+    }
+
+    NamedList<?> response;
+    InputStream is = null;
+    try {
+      var req = createReplicationHandlerRequest(params);
+      req.setResponseParser(new InputStreamResponseParser(FILE_STREAM));
+      if (useExternalCompression) req.addHeader("Accept-Encoding", "gzip");
+      response = solrClient.requestWithBaseUrl(leaderBaseUrl, req, leaderCoreName);
+      final var responseStatus = (Integer) response.get("responseStatus");
+      is = (InputStream) response.get("stream");
+
+      if (responseStatus != 200) {
+        final var errorMsg =
+            String.format(
+                Locale.ROOT,
+                "Unexpected status code [%d] when downloading file [%s].",
+                responseStatus,
+                fileName);
+        closeStreamAndBuildIOE(is, errorMsg, null);
+      }
+
+      if (useInternalCompression) {
+        is = new InflaterInputStream(is);
+      }
+      return new FastInputStream(is);
+    } catch (Exception e) {
+      final var ioe = closeStreamAndBuildIOE(is, "Could not download file '" + fileName + "'", e);
+      throw ioe;
+    }
+  }
+
+  @Override
   public void close() throws IOException {
     // No-op: IndexFetcher owns the solrClient lifecycle (closed in destroy())
     // A future storage source might close object-storage clients here
+  }
+
+  private IOException closeStreamAndBuildIOE(InputStream is, String exceptionMessage, Exception e) {
+    IOUtils.closeQuietly(is);
+    if (e != null) {
+      return new IOException(exceptionMessage, e);
+    }
+    return new IOException(exceptionMessage);
   }
 
   // --- Private helpers (mirror IndexFetcher patterns) ---

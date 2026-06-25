@@ -176,6 +176,9 @@ public class IndexFetcher {
 
   private final HttpJettySolrClient solrClient;
 
+  // HydrationSource for the current fetch operation (set in fetchLatestIndex, used by FileFetcher)
+  private HydrationSource currentHydrationSource;
+
   private Integer soTimeout;
 
   private boolean skipCommitOnLeaderVersionZero = true;
@@ -442,7 +445,12 @@ public class IndexFetcher {
 
     // Create the hydration source (leader-based for TLOG/PULL; future: storage-based)
     HydrationSource hydrationSource =
-        fetchFromLeader ? new LeaderHydrationSource(solrCore, solrClient, this) : null;
+        fetchFromLeader
+            ? new LeaderHydrationSource(
+                solrCore, solrClient, this, useInternalCompression, useExternalCompression)
+            : null;
+    // Store for FileFetcher.getStream() to delegate to
+    this.currentHydrationSource = hydrationSource;
 
     try {
       if (hydrationSource != null) {
@@ -778,6 +786,8 @@ public class IndexFetcher {
           log.warn("Error closing hydration source", e);
         }
       }
+      // Clear the hydration source reference
+      this.currentHydrationSource = null;
       if (!cleanupDone) {
         cleanup(solrCore, tmpIndexDir, indexDir, deleteTmpIdxDir, tmpTlogDir, successfulInstall);
       }
@@ -1767,6 +1777,15 @@ public class IndexFetcher {
 
     /** Open a new stream using HttpClient */
     private FastInputStream getStream() throws IOException {
+      // If we have a hydration source, delegate to it (leader-based or future storage-based)
+      if (currentHydrationSource != null) {
+        // Determine if this is a conf file based on the solrParamOutput
+        boolean confFile = CONF_FILE_SHORT.equals(solrParamOutput);
+        return currentHydrationSource.openFileStream(
+            fileName, indexGen, bytesDownloaded, confFile, includeChecksum);
+      }
+
+      // Legacy path: direct leader fetch (non-cloud replication; fetchFromLeader == false)
       ModifiableSolrParams params = new ModifiableSolrParams();
 
       // the method is command=filecontent

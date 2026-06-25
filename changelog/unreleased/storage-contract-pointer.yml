@@ -1,0 +1,7 @@
+title: Add storage-replica pointer model (latest.json)
+type: added
+authors:
+  - name: Joe Streeky
+links:
+  - name: storage-pull-replica F2
+    url: https://github.com/lucidworks/solr_replica_types

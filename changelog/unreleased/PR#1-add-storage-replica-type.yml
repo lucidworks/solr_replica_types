@@ -1,0 +1,7 @@
+title: Add a new STORAGE replica type (foundation). Like PULL, it is read-only and never leader-eligible; it is intended to hydrate its index from cloud object storage. This change adds the Replica.Type.STORAGE enum value and the storageReplicas parameter, and routes STORAGE like PULL at replica-type-specific sites. Full functionality (placement support, storage hydration, leaderless shards) lands in follow-up changes.
+type: added
+authors:
+- name: Joe Streeky
+links:
+- name: PR#1
+  url: https://github.com/lucidworks/solr_replica_types/pull/1

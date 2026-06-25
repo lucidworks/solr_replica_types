@@ -118,7 +118,17 @@ public class Replica extends ZkNodeProps implements MapWriter {
      * are only pull replicas in the collection at some point, updates will fail same as if there is
      * no leaders, queries continue to work), so they don’t even participate in elections.
      */
-    PULL(false, false, true, CollectionAdminParams.PULL_REPLICAS);
+    PULL(false, false, true, CollectionAdminParams.PULL_REPLICAS),
+    /**
+     * A read-only replica type that, like {@link Type#PULL}, never becomes leader and keeps no
+     * transaction log, but is intended to hydrate its index from cloud object storage via a
+     * pluggable hydration source.
+     *
+     * <p><b>NOTE</b>: The constructor flags deliberately mirror {@link Type#PULL} for now so the
+     * existing replication-polling path is reused; the source-redirection seam and real storage
+     * hydration land in later changes (F1/S1).
+     */
+    STORAGE(false, false, true, CollectionAdminParams.STORAGE_REPLICAS);
 
     /** Whether replicas of this type join the leader election and can be elected. */
     public final boolean leaderEligible;

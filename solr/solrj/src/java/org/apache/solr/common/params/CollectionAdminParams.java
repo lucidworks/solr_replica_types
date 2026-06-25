@@ -43,6 +43,7 @@ public interface CollectionAdminParams {
   String NRT_REPLICAS = "nrtReplicas";
   String PULL_REPLICAS = "pullReplicas";
   String TLOG_REPLICAS = "tlogReplicas";
+  String STORAGE_REPLICAS = "storageReplicas";
 
   String REPLICATION_FACTOR = "replicationFactor";
 

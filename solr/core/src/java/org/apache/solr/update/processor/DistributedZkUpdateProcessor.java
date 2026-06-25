@@ -200,8 +200,8 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
                 && node.getNodeProps().getCoreName().equals(req.getCore().getName()));
 
     if (!isLeader && req.getParams().get(COMMIT_END_POINT, "").equals("replicas")) {
-      if (replicaType == Replica.Type.PULL) {
-        log.warn("Commit not supported on replicas of type {}", Replica.Type.PULL);
+      if (replicaType == Replica.Type.PULL || replicaType == Replica.Type.STORAGE) {
+        log.warn("Commit not supported on replicas of type {}", replicaType);
       } else if (replicaType == Replica.Type.NRT) {
         doLocalCommit(cmd);
       }

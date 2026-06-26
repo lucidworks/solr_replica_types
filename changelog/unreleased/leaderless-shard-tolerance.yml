@@ -1,4 +1,4 @@
-title: Allow creation of leaderless shards (zero leader-eligible replicas) and reject writes promptly
+title: Leaderless shards (zero leader-eligible replicas) can be created and reach ACTIVE
 type: added
 authors:
   - name: Joe Streeky

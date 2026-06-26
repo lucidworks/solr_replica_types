@@ -21,6 +21,8 @@ import org.apache.solr.client.solrj.SolrClient;
 import org.apache.solr.client.solrj.SolrServerException;
 import org.apache.solr.client.solrj.impl.CloudSolrClient;
 import org.apache.solr.client.solrj.request.CollectionAdminRequest;
+import org.apache.solr.client.solrj.request.SolrQuery;
+import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.client.solrj.response.RequestStatusState;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrInputDocument;
@@ -46,10 +48,42 @@ public class LeaderlessShardCreateTest extends SolrCloudTestCase {
   }
 
   @Test
+  public void testLeaderlessReplicasReachActiveAndServeQueries() throws Exception {
+    // F3-PR2: Leaderless shard replicas should reach ACTIVE and serve queries (empty index for
+    // now, storage hydration in S1)
+    String collName = LEADERLESS_COLLECTION + "_active";
+    CollectionAdminRequest.createCollection(collName, "conf", 1, 0, 0, 2)
+        .processAndWait(cluster.getSolrClient(), DEFAULT_TIMEOUT);
+
+    // Verify collection was created and replicas are ACTIVE
+    DocCollection collection = cluster.getZkStateReader().getClusterState().getCollection(collName);
+    assertNotNull("Collection should exist", collection);
+    assertEquals("Should have 1 shard", 1, collection.getSlices().size());
+
+    Slice shard = collection.getSlice("shard1");
+    assertNotNull("Shard should exist", shard);
+    assertNull("Shard should have no leader", shard.getLeader());
+
+    assertEquals("Should have 2 replicas", 2, shard.getReplicas().size());
+    for (Replica replica : shard.getReplicas()) {
+      assertEquals("All replicas should be PULL", Replica.Type.PULL, replica.getType());
+      assertEquals(
+          "Leaderless PULL replica should reach ACTIVE", Replica.State.ACTIVE, replica.getState());
+    }
+
+    // Verify queries work (empty index until S1 storage hydration)
+    CloudSolrClient client = cluster.getSolrClient();
+    QueryResponse response = client.query(collName, new SolrQuery("*:*"));
+    assertNotNull("Query response should not be null", response);
+    assertEquals(
+        "Leaderless shard should serve queries (empty index)",
+        0,
+        response.getResults().getNumFound());
+  }
+
+  @Test
   public void testCreatePullOnlyCollection() throws Exception {
     // Create a collection with only PULL replicas (zero leader-eligible replicas)
-    // Use async + poll cluster state to avoid blocking on ACTIVE (replicas won't reach ACTIVE
-    // until F3-PR2)
     String asyncId =
         CollectionAdminRequest.createCollection(LEADERLESS_COLLECTION, "conf", 1, 0, 0, 2)
             .processAsync(cluster.getSolrClient());
@@ -60,8 +94,6 @@ public class LeaderlessShardCreateTest extends SolrCloudTestCase {
     RequestStatusState state =
         waitForAsyncRequestCompletion(requestStatus, cluster.getSolrClient(), 30);
 
-    // The request may complete but replicas won't reach ACTIVE (that's F3-PR2).
-    // We just need to confirm the collection was created.
     assertEquals("Collection creation should complete", RequestStatusState.COMPLETED, state);
 
     // Verify the collection exists with 2 PULL replicas and no leader
@@ -82,16 +114,10 @@ public class LeaderlessShardCreateTest extends SolrCloudTestCase {
 
   @Test
   public void testWriteToLeaderlessShardRejectedWithForbidden() throws Exception {
-    // Create leaderless collection (async, don't wait for ACTIVE)
-    String asyncId =
-        CollectionAdminRequest.createCollection(
-                LEADERLESS_COLLECTION + "_write", "conf", 1, 0, 0, 2)
-            .processAsync(cluster.getSolrClient());
-
-    CollectionAdminRequest.RequestStatus requestStatus =
-        CollectionAdminRequest.requestStatus(asyncId);
-    RequestStatusState writeState =
-        waitForAsyncRequestCompletion(requestStatus, cluster.getSolrClient(), 30);
+    // Create leaderless collection
+    String collName = LEADERLESS_COLLECTION + "_write";
+    CollectionAdminRequest.createCollection(collName, "conf", 1, 0, 0, 2)
+        .processAndWait(cluster.getSolrClient(), DEFAULT_TIMEOUT);
 
     // Attempt to write to the leaderless shard; should get FORBIDDEN promptly (not a timeout)
     CloudSolrClient client = cluster.getSolrClient();
@@ -103,7 +129,7 @@ public class LeaderlessShardCreateTest extends SolrCloudTestCase {
         expectThrows(
             SolrException.class,
             () -> {
-              client.add(LEADERLESS_COLLECTION + "_write", doc);
+              client.add(collName, doc);
             });
 
     assertEquals(
@@ -113,6 +139,44 @@ public class LeaderlessShardCreateTest extends SolrCloudTestCase {
     assertTrue(
         "Error message should mention leaderless/no leader-eligible replicas",
         thrown.getMessage().contains("no leader-eligible replicas"));
+  }
+
+  @Test
+  public void testDeleteByQueryOnLeaderlessShardRejected() throws Exception {
+    // F3-PR2: DBQ should be rejected promptly, not timeout
+    String collName = LEADERLESS_COLLECTION + "_dbq";
+    CollectionAdminRequest.createCollection(collName, "conf", 1, 0, 0, 1)
+        .processAndWait(cluster.getSolrClient(), DEFAULT_TIMEOUT);
+
+    CloudSolrClient client = cluster.getSolrClient();
+
+    SolrException thrown =
+        expectThrows(
+            SolrException.class,
+            () -> {
+              client.deleteByQuery(collName, "*:*");
+            });
+
+    assertEquals(
+        "Delete-by-query should be rejected with FORBIDDEN",
+        SolrException.ErrorCode.FORBIDDEN.code,
+        thrown.code());
+    assertTrue(
+        "Error message should mention delete-by-query and no leader-eligible replicas",
+        thrown.getMessage().contains("delete-by-query")
+            || thrown.getMessage().contains("no leader-eligible replicas"));
+  }
+
+  @Test
+  public void testCommitOnLeaderlessShardIsNoOp() throws Exception {
+    // F3-PR2: commit should be a no-op (not timeout or error)
+    String collName = LEADERLESS_COLLECTION + "_commit";
+    CollectionAdminRequest.createCollection(collName, "conf", 1, 0, 0, 1)
+        .processAndWait(cluster.getSolrClient(), DEFAULT_TIMEOUT);
+
+    CloudSolrClient client = cluster.getSolrClient();
+    // Commit should succeed silently (no-op on leaderless shard)
+    client.commit(collName);
   }
 
   @Test

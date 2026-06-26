@@ -1304,7 +1304,11 @@ public class CollectionsHandler extends RequestHandlerBase implements Permission
                     if (!checkLeaderOnly) replicas = shard.getReplicas();
                     else {
                       replicas = new ArrayList<Replica>();
-                      replicas.add(shard.getLeader());
+                      Replica leader = shard.getLeader();
+                      // Leaderless shard (no leader-eligible replicas): no leader to check, skip
+                      if (leader != null) {
+                        replicas.add(leader);
+                      }
                     }
                     for (Replica replica : replicas) {
                       State state = replica.getState();

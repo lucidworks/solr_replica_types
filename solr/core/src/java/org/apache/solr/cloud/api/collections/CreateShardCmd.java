@@ -70,11 +70,16 @@ public class CreateShardCmd implements CollApiCmds.CollectionApiCommand {
 
     ReplicaCount numReplicas = ReplicaCount.fromMessage(message, collection, 1);
     if (!numReplicas.hasLeaderReplica()) {
-      throw new SolrException(
-          SolrException.ErrorCode.BAD_REQUEST,
-          "Unexpected number of replicas ("
-              + numReplicas
-              + "), there must be at least one leader-eligible replica");
+      // Allow leaderless shards (zero leader-eligible replicas) if at least one PULL replica
+      // is requested. Reject only if there are no replicas at all.
+      if (numReplicas.total() == 0) {
+        throw new SolrException(
+            SolrException.ErrorCode.BAD_REQUEST,
+            "Unexpected number of replicas ("
+                + numReplicas
+                + "), there must be at least one replica");
+      }
+      // Leaderless shard (e.g., PULL-only) is allowed and will be read-only.
     }
 
     ZkNodeProps m = cloneZkPropsWithOperation(message, CREATESHARD);

@@ -758,6 +758,28 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
 
     String shardId = slice.getName();
 
+    // Detect leaderless shard (no leader-eligible replicas) early and reject writes promptly
+    // without blocking in getLeaderRetry. This avoids multi-second waits when there's no leader
+    // possible. Only check if there's no current leader; if there IS a leader, proceed normally.
+    if (slice.getLeader() == null) {
+      boolean hasLeaderEligibleReplica = false;
+      for (Replica replica : slice.getReplicas()) {
+        if (replica.getType().leaderEligible) {
+          hasLeaderEligibleReplica = true;
+          break;
+        }
+      }
+      if (!hasLeaderEligibleReplica) {
+        throw new SolrException(
+            SolrException.ErrorCode.FORBIDDEN,
+            "Shard "
+                + shardId
+                + " in collection "
+                + collection
+                + " has no leader-eligible replicas. Writes are not supported on leaderless shards.");
+      }
+    }
+
     try {
       // Not equivalent to getLeaderProps, which  retries to find a leader.
       // Replica leader = slice.getLeader();

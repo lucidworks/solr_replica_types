@@ -1,0 +1,5 @@
+title: Allow creation of leaderless shards (zero leader-eligible replicas) and reject writes promptly
+type: added
+authors:
+  - name: Joe Streeky
+links: []

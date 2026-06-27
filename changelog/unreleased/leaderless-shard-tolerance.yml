@@ -1,0 +1,5 @@
+title: Leaderless shards (zero leader-eligible replicas) can be created and reach ACTIVE
+type: added
+authors:
+  - name: Joe Streeky
+links: []

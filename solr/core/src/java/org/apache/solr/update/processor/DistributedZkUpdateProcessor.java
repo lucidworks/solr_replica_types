@@ -175,6 +175,33 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
     Replica leaderReplica = null;
     zkCheck(cmd);
     try {
+      // Check for leaderless shard before calling getLeaderRetry (same gate as setupRequest/DBQ).
+      // For commit, we return early (no-op) rather than throwing, since commit on a read-only
+      // replica is already a no-op (handled by isReadOnly check above), and leaderless shards
+      // are effectively read-only.
+      String shardId = cloudDesc.getShardId();
+      ClusterState cs = zkController.getClusterState();
+      DocCollection coll = cs.getCollection(collection);
+      Slice slice = coll.getSlice(shardId);
+      if (slice != null && slice.getLeader() == null) {
+        boolean hasLeaderEligibleReplica = false;
+        for (Replica replica : slice.getReplicas()) {
+          if (replica.getType().leaderEligible) {
+            hasLeaderEligibleReplica = true;
+            break;
+          }
+        }
+        if (!hasLeaderEligibleReplica) {
+          // Leaderless shard: commit is a no-op (similar to read-only collection above).
+          // No updates can occur, so there's nothing to commit.
+          if (log.isDebugEnabled()) {
+            log.debug(
+                "Commit on leaderless shard {} is a no-op (no leader-eligible replicas)", shardId);
+          }
+          return;
+        }
+      }
+
       leaderReplica =
           zkController.getZkStateReader().getLeaderRetry(collection, cloudDesc.getShardId());
     } catch (InterruptedException e) {
@@ -486,6 +513,28 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
     List<SolrCmdDistributor.Node> leaders = new ArrayList<>(slices.size());
     for (Slice slice : slices) {
       String sliceName = slice.getName();
+
+      // Check for leaderless shard before calling getLeaderRetry (same gate as setupRequest/DBQ)
+      if (slice.getLeader() == null) {
+        boolean hasLeaderEligibleReplica = false;
+        for (Replica replica : slice.getReplicas()) {
+          if (replica.getType().leaderEligible) {
+            hasLeaderEligibleReplica = true;
+            break;
+          }
+        }
+        if (!hasLeaderEligibleReplica) {
+          throw new SolrException(
+              SolrException.ErrorCode.FORBIDDEN,
+              "Shard "
+                  + sliceName
+                  + " in collection "
+                  + collection
+                  + " has no leader-eligible replicas. Writes (delete-by-query) are not supported"
+                  + " on leaderless shards.");
+        }
+      }
+
       Replica leader;
       try {
         leader = zkController.getZkStateReader().getLeaderRetry(collection, sliceName);
@@ -621,6 +670,31 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
     String shardId = cloudDesc.getShardId();
 
     try {
+      // Check for leaderless shard (same gate as setupRequest) before calling getLeaderRetry,
+      // which would timeout waiting for a nonexistent leader.
+      ClusterState cs = zkController.getClusterState();
+      DocCollection coll = cs.getCollection(collection);
+      Slice slice = coll.getSlice(shardId);
+      if (slice != null && slice.getLeader() == null) {
+        boolean hasLeaderEligibleReplica = false;
+        for (Replica replica : slice.getReplicas()) {
+          if (replica.getType().leaderEligible) {
+            hasLeaderEligibleReplica = true;
+            break;
+          }
+        }
+        if (!hasLeaderEligibleReplica) {
+          throw new SolrException(
+              SolrException.ErrorCode.FORBIDDEN,
+              "Shard "
+                  + shardId
+                  + " in collection "
+                  + collection
+                  + " has no leader-eligible replicas. Writes (delete-by-query) are not supported"
+                  + " on leaderless shards.");
+        }
+      }
+
       Replica leaderReplica = zkController.getZkStateReader().getLeaderRetry(collection, shardId);
       isLeader = leaderReplica.getName().equals(cloudDesc.getCoreNodeName());
 
@@ -757,6 +831,28 @@ public class DistributedZkUpdateProcessor extends DistributedUpdateProcessor {
     }
 
     String shardId = slice.getName();
+
+    // Detect leaderless shard (no leader-eligible replicas) early and reject writes promptly
+    // without blocking in getLeaderRetry. This avoids multi-second waits when there's no leader
+    // possible. Only check if there's no current leader; if there IS a leader, proceed normally.
+    if (slice.getLeader() == null) {
+      boolean hasLeaderEligibleReplica = false;
+      for (Replica replica : slice.getReplicas()) {
+        if (replica.getType().leaderEligible) {
+          hasLeaderEligibleReplica = true;
+          break;
+        }
+      }
+      if (!hasLeaderEligibleReplica) {
+        throw new SolrException(
+            SolrException.ErrorCode.FORBIDDEN,
+            "Shard "
+                + shardId
+                + " in collection "
+                + collection
+                + " has no leader-eligible replicas. Writes are not supported on leaderless shards.");
+      }
+    }
 
     try {
       // Not equivalent to getLeaderProps, which  retries to find a leader.

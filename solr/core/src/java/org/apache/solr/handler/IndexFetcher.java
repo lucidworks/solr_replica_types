@@ -98,7 +98,9 @@ import org.apache.solr.cloud.ZkController;
 import org.apache.solr.common.SolrException;
 import org.apache.solr.common.SolrException.ErrorCode;
 import org.apache.solr.common.cloud.ClusterState;
+import org.apache.solr.common.cloud.DocCollection;
 import org.apache.solr.common.cloud.Replica;
+import org.apache.solr.common.cloud.Slice;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.SolrParams;
@@ -426,6 +428,24 @@ public class IndexFetcher {
     try {
       if (fetchFromLeader) {
         assert !solrCore.isClosed() : "Replication should be stopped before closing the core";
+
+        // Bifurcation point for leaderless shards (0 leader-eligible replicas).
+        // When there's no leader possible, skip leader hydration and allow the replica to go ACTIVE
+        // with an empty index. Storage hydration (S1) will plug in here via the hydration-source
+        // seam. Gated strictly on leaderless shard to preserve existing NRT/TLOG/PULL behavior.
+        if (isLeaderlessShard()) {
+          // DEBUG, not INFO: this runs on every poll for a steady-state leaderless replica.
+          if (log.isDebugEnabled()) {
+            log.debug(
+                "Leaderless shard (no leader-eligible replicas): skipping leader replication;"
+                    + " replica serves its local index. Storage hydration (S1) will plug in here.");
+          }
+          // For now (before S1 storage hydration), return success to allow replica to reach ACTIVE
+          // with empty index. In S1, a StorageHydrationSource will replace this no-op.
+          successfulInstall = true;
+          return IndexFetchResult.INDEX_FETCH_SUCCESS;
+        }
+
         Replica replica = getLeaderReplica();
         CloudDescriptor cd = solrCore.getCoreDescriptor().getCloudDescriptor();
         if (cd.getCoreNodeName().equals(replica.getName())) {
@@ -781,6 +801,42 @@ public class IndexFetcher {
     Replica leaderReplica =
         zkController.getZkStateReader().getLeaderRetry(cd.getCollectionName(), cd.getShardId());
     return leaderReplica;
+  }
+
+  /**
+   * Check if this shard has NO leader-eligible replicas (a leaderless/storage-only shard). Used to
+   * bifurcate recovery: leaderless shards skip leader replication and instead hydrate from storage
+   * (or start with an empty index until storage hydration is implemented in S1).
+   *
+   * @return true if shard has 0 leader-eligible replicas, false otherwise
+   */
+  private boolean isLeaderlessShard() {
+    try {
+      ZkController zkController = solrCore.getCoreContainer().getZkController();
+      if (zkController == null) {
+        return false; // not in cloud mode
+      }
+      CloudDescriptor cd = solrCore.getCoreDescriptor().getCloudDescriptor();
+      ClusterState clusterState = zkController.getClusterState();
+      DocCollection docCollection = clusterState.getCollection(cd.getCollectionName());
+      Slice slice = docCollection.getSlice(cd.getShardId());
+
+      if (slice == null) {
+        return false;
+      }
+
+      // Check if any replica in this shard is leader-eligible
+      long leaderEligibleCount =
+          slice.getReplicas().stream().filter(r -> r.getType().leaderEligible).count();
+
+      if (log.isDebugEnabled()) {
+        log.debug("Shard {} has {} leader-eligible replicas", cd.getShardId(), leaderEligibleCount);
+      }
+      return leaderEligibleCount == 0;
+    } catch (Exception e) {
+      log.error("Error checking if shard is leaderless", e);
+      return false; // fail safe: assume not leaderless on error
+    }
   }
 
   private void cleanup(

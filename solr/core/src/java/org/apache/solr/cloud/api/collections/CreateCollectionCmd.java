@@ -594,12 +594,16 @@ public class CreateCollectionCmd implements CollApiCmds.CollectionApiCommand {
       // not force a replica count.
       numReplicas.put(Replica.Type.defaultType(), 1);
     } else if (!hasLeaderEligibleReplica) {
-      // This can still fail if the user manually forced "0" replica counts.
-      throw new SolrException(
-          SolrException.ErrorCode.BAD_REQUEST,
-          "Unexpected number of replicas ("
-              + numReplicas
-              + "), there must be at least one leader-eligible replica");
+      // Allow leaderless shards (zero leader-eligible replicas) if at least one PULL replica
+      // is requested. Reject only if there are no replicas at all.
+      if (numReplicas.total() == 0) {
+        throw new SolrException(
+            SolrException.ErrorCode.BAD_REQUEST,
+            "Unexpected number of replicas ("
+                + numReplicas
+                + "), there must be at least one replica");
+      }
+      // Leaderless shard (e.g., PULL-only) is allowed and will be read-only.
     }
     return numReplicas;
   }
